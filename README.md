@@ -12,7 +12,7 @@ https://raw.githubusercontent.com/kbarni05/szamlazz-hu-export/main/szamlazz-expo
 
 1. Jelentkezz be a Számlázz.hu oldalára.
 2. Nyisd meg a kimenő számlák vagy a nyugták listáját.
-3. A jobb alsó exportpanelben válaszd ki a típust, a dátum alapját (keltezés vagy teljesítés), a dátumszűrést, a rendezést és az esetleges pótló ÁFA-kulcsot.
+3. A jobb alsó exportpanelben válaszd ki a típust, a dátum alapját (keltezés vagy teljesítés), a dátumszűrést, a rendezési preferenciát (rendezés alapja és iránya), a partner (vevő) nevének exportálását és az esetleges pótló ÁFA-kulcsot.
 4. Kattints az **Ellenőrzés és másolás** gombra.
 5. Ellenőrzés után másold az adatokat, majd Excelben nyomj `Ctrl+V`-t.
 
@@ -23,6 +23,14 @@ A repó nem tartalmaz tokent, cookie-t, jelszót vagy más bejelentkezési adato
 ## Frissítés
 
 A Tampermonkey és a ScriptCat az userscript fejlécében megadott `@updateURL` és `@downloadURL` alapján tudja ellenőrizni az új verziókat. ScriptCatban a script Settings fülén a Check Update kapcsolót is engedélyezni kell. Minden kiadott javítás verziószám-emeléssel a `main` ágra kerül.
+
+## Változások a 3.3.0 verzióban
+
+- Alapértelmezett növekvő dátumsorrend (legrégebbi elöl) a csökkenő helyett.
+- Mentett rendezési preferencia a kilistázáshoz: rendezés kiválasztott dátum, bizonylatszám, partner (vevő) neve, fizetési határidő, bruttó vagy nettó összeg szerint, növekvő vagy csökkenő irányban.
+- Külön kapcsolható opció a partner (vevő) nevének exportálásához és előnézeti megjelenítéséhez.
+- Javított partnernév-kinyerés beágyazott `vevo`/`partner` objektumok és üres szóközös mezők esetén, valamint nyugtáknál is.
+- Pontos ÁFA-forrás jelölés akkor is, ha a nettó és ÁFA érték kizárólag a bruttó összegből és a pótló ÁFA-kulcsból lett kiszámítva, továbbá hibabiztos `localStorage` kezelés.
 
 ## Változások a 3.2.3 verzióban
 

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Számlázz.hu teljes export szűrővel és ÁFA-számítással
 // @namespace    https://github.com/kbarni05/szamlazz-hu-export
-// @version      3.2.3
-// @description  Kimenő számlák és nyugták ellenőrzött, Excelbe másolható exportja választható dátumalappal, rendezéssel és opcionális ÁFA-számítással
+// @version      3.3.0
+// @description  Kimenő számlák és nyugták ellenőrzött, Excelbe másolható exportja választható dátumalappal, rendezési preferenciával, opcionális partnernévvel és ÁFA-számítással
 // @author       kbarni05
 // @homepageURL  https://github.com/kbarni05/szamlazz-hu-export
 // @supportURL   https://github.com/kbarni05/szamlazz-hu-export/issues
@@ -25,7 +25,9 @@
     customVatRate: "szamlazz_export_custom_vat_rate",
     roundingMode: "szamlazz_export_rounding_mode",
     dateBasis: "szamlazz_export_date_basis",
+    sortBy: "szamlazz_export_sort_by",
     sortDirection: "szamlazz_export_sort_direction",
+    includeCustomer: "szamlazz_export_include_customer",
     minimized: "szamlazz_export_minimized"
   };
 
@@ -77,9 +79,21 @@
   const observedApi = {};
   let sessionHeaders = {};
 
+  function storageGet(key) {
+    try { return localStorage.getItem(key); } catch (_) { return null; }
+  }
+
+  function storageSet(key, value) {
+    try { localStorage.setItem(key, String(value)); } catch (_) {}
+  }
+
+  function storageRemove(key) {
+    try { localStorage.removeItem(key); } catch (_) {}
+  }
+
   // A korábbi oldalbetöltés cég- és tokenpárja nem az aktuális munkamenet.
-  localStorage.removeItem(STORAGE.companyId);
-  localStorage.removeItem(STORAGE.token);
+  storageRemove(STORAGE.companyId);
+  storageRemove(STORAGE.token);
 
   function pageWindow() {
     try {
@@ -189,9 +203,26 @@
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#039;");
 
+  function unwrapText(value) {
+    if (!hasValue(value)) return "";
+    if (typeof value !== "object") {
+      const text = String(value).trim();
+      return text ? value : "";
+    }
+    for (const key of [
+      "nev", "name", "teljesNev", "fullName", "displayName",
+      "partnerNev", "vevoNev", "cegnev", "companyName"
+    ]) {
+      const nested = value[key];
+      if (hasValue(nested) && typeof nested !== "object" && String(nested).trim()) return nested;
+    }
+    return "";
+  }
+
   function firstExisting(object, keys) {
     for (const key of keys) {
-      if (hasValue(object?.[key])) return object[key];
+      const value = unwrapText(object?.[key]);
+      if (value !== "") return value;
     }
     return "";
   }
@@ -203,7 +234,7 @@
       visited.add(value);
       for (const [key, child] of Object.entries(value)) {
         const normalized = key.toLowerCase();
-        if (patterns.some(pattern => pattern.test(normalized)) && hasValue(child) && typeof child !== "object") {
+        if (patterns.some(pattern => pattern.test(normalized)) && hasValue(child) && typeof child !== "object" && String(child).trim()) {
           return child;
         }
       }
@@ -330,28 +361,66 @@
     return dateBasis === "fulfillment" ? "Teljesítés dátuma" : "Keltezés dátuma";
   }
 
-  function sortDirectionLabel(sortDirection) {
-    return sortDirection === "asc" ? "Legrégebbi elöl" : "Legújabb elöl";
+  function sortByLabel(sortBy, dateBasis) {
+    switch (sortBy) {
+      case "number": return "Bizonylatszám";
+      case "customer": return "Partner (vevő) neve";
+      case "dueDate": return "Fizetési határidő";
+      case "gross": return "Bruttó összeg";
+      case "net": return "Nettó összeg";
+      default: return dateBasisLabel(dateBasis);
+    }
+  }
+
+  function sortDirectionLabel(sortDirection, sortBy = "date") {
+    const isDesc = sortDirection === "desc";
+    if (sortBy === "customer") return isDesc ? "Csökkenő (Z–A)" : "Növekvő (A–Z)";
+    if (sortBy === "number") return isDesc ? "Csökkenő (nagyobb elöl)" : "Növekvő (kisebb elöl)";
+    if (sortBy === "gross" || sortBy === "net") return isDesc ? "Csökkenő (legnagyobb elöl)" : "Növekvő (legkisebb elöl)";
+    return isDesc ? "Csökkenő (legújabb elöl)" : "Növekvő (legrégebbi elöl)";
+  }
+
+  function compareNullable(left, right, compareFn, isDesc) {
+    const leftMissing = left === null || left === "";
+    const rightMissing = right === null || right === "";
+    if (leftMissing && rightMissing) return 0;
+    if (leftMissing) return 1;
+    if (rightMissing) return -1;
+    const result = compareFn(left, right);
+    return isDesc ? -result : result;
+  }
+
+  function sortRows(rows, dateBasis, sortBy = "date", sortDirection = "asc") {
+    const isDesc = sortDirection === "desc";
+    const compareNumber = (left, right) => String(left.number).localeCompare(String(right.number), "hu", { numeric: true });
+
+    return [...rows].sort((left, right) => {
+      let result = 0;
+      if (sortBy === "number") {
+        result = compareNullable(left.number, right.number, (a, b) => String(a).localeCompare(String(b), "hu", { numeric: true }), isDesc);
+      } else if (sortBy === "customer") {
+        result = compareNullable(left.customer, right.customer, (a, b) => String(a).localeCompare(String(b), "hu", { sensitivity: "base" }), isDesc);
+      } else if (sortBy === "dueDate") {
+        result = compareNullable(validPlainDate(left.dueDate), validPlainDate(right.dueDate), (a, b) => a.localeCompare(b), isDesc);
+      } else if (sortBy === "gross") {
+        result = compareNullable(left.grossNumber, right.grossNumber, (a, b) => a - b, isDesc);
+      } else if (sortBy === "net") {
+        result = compareNullable(left.netNumber, right.netNumber, (a, b) => a - b, isDesc);
+      } else {
+        const leftDate = validPlainDate(rowBasisDate(left, dateBasis));
+        const rightDate = validPlainDate(rowBasisDate(right, dateBasis));
+        if (!leftDate && !rightDate) return compareNumber(left, right);
+        result = compareNullable(leftDate, rightDate, (a, b) => a.localeCompare(b), isDesc);
+      }
+
+      if (result !== 0) return result;
+      const tie = compareNumber(left, right);
+      return isDesc ? -tie : tie;
+    });
   }
 
   function sortRowsByDate(rows, dateBasis, sortDirection) {
-    return [...rows].sort((left, right) => {
-      const leftDate = validPlainDate(rowBasisDate(left, dateBasis));
-      const rightDate = validPlainDate(rowBasisDate(right, dateBasis));
-
-      if (!leftDate && !rightDate) {
-        return String(left.number).localeCompare(String(right.number), "hu", { numeric: true });
-      }
-      if (!leftDate) return 1;
-      if (!rightDate) return -1;
-
-      let result = leftDate.localeCompare(rightDate);
-      if (sortDirection === "desc") result *= -1;
-      if (result !== 0) return result;
-
-      result = String(left.number).localeCompare(String(right.number), "hu", { numeric: true });
-      return sortDirection === "desc" ? -result : result;
-    });
+    return sortRows(rows, dateBasis, "date", sortDirection);
   }
 
   function formatYmd(date) {
@@ -474,7 +543,7 @@
 
   function invoiceCustomer(szfej, item) {
     return firstExisting(szfej, ["vevoNev", "vevonev", "vevo", "partnerNev", "partnernev", "cegnev", "nev"])
-      || firstExisting(item?.partner, ["nev", "name", "partnerNev", "vevoNev", "cegnev", "companyName"])
+      || firstExisting(item?.partner, ["nev", "name", "teljesNev", "fullName", "displayName", "partnerNev", "vevoNev", "cegnev", "companyName"])
       || deepFindValue(item, [/^vevonev$/, /^partnernev$/, /customername/, /buyername/, /^cegnev$/]);
   }
 
@@ -508,8 +577,9 @@
       || deepFindValue(item, [/^nyugtaszam$/, /^bizonylatszam$/]);
   }
 
-  const receiptCustomer = (nyfej, item) => firstExisting(nyfej, ["vevoNev", "vevonev", "vevo", "partnerNev", "cegnev", "nev"])
-    || deepFindValue(item, [/^vevonev$/, /^partnernev$/, /customername/, /^cegnev$/]);
+  const receiptCustomer = (nyfej, item) => firstExisting(nyfej, ["vevoNev", "vevonev", "vevo", "partnerNev", "partnernev", "cegnev", "nev"])
+    || firstExisting(item?.partner, ["nev", "name", "teljesNev", "fullName", "displayName", "partnerNev", "vevoNev", "cegnev", "companyName"])
+    || deepFindValue(item, [/^vevonev$/, /^partnernev$/, /customername/, /buyername/, /^cegnev$/]);
   const receiptIssueDate = (nyfej, item) => firstExisting(nyfej, ["keltDat", "keltDatum", "keltezes", "issueDate"])
     || deepFindValue(item, [/^keltdat$/, /keltdatum/, /issuedate/]);
   const receiptFulfillmentDate = nyfej => firstExisting(nyfej, ["teljDat", "teljDatum", "teljesitesDat", "teljesitesDatum"]);
@@ -523,6 +593,7 @@
     let vat = parseNumber(vatRaw);
     let gross = parseNumber(grossRaw);
     const original = { net: net !== null, vat: vat !== null, gross: gross !== null };
+    let usedFallbackVat = false;
 
     if (vat === null && net !== null && gross !== null) vat = roundAmount(gross - net, roundingMode);
     if (gross === null && net !== null && vat !== null) gross = roundAmount(net + vat, roundingMode);
@@ -530,16 +601,18 @@
     if (net !== null && vat === null && gross === null && fallbackVatRate !== null) {
       vat = roundAmount(net * fallbackVatRate / 100, roundingMode);
       gross = roundAmount(net + vat, roundingMode);
+      usedFallbackVat = true;
     }
     if (gross !== null && net === null && vat === null && fallbackVatRate !== null) {
       net = roundAmount(gross / (1 + fallbackVatRate / 100), roundingMode);
       vat = roundAmount(gross - net, roundingMode);
+      usedFallbackVat = true;
     }
 
     let source = "Hiányos";
     if (original.net && original.vat && original.gross) source = "API";
     else if (net !== null && vat !== null && gross !== null) {
-      source = (!original.vat && !original.gross && fallbackVatRate !== null)
+      source = usedFallbackVat
         ? `${fallbackVatRate}% alapján számítva`
         : "Részben számítva";
     }
@@ -574,7 +647,7 @@
     };
   }
 
-  async function exportMode(mode, range, fallbackVatRate, roundingMode, dateBasis, sortDirection, log, signal) {
+  async function exportMode(mode, range, fallbackVatRate, roundingMode, dateBasis, sortDirection, log, signal, sortBy = "date") {
     const isInvoice = mode === "invoice";
     const pageSize = isInvoice ? CONFIG.invoicePageSize : CONFIG.receiptPageSize;
     const url = isInvoice ? API.invoice : API.receipt;
@@ -622,20 +695,23 @@
     }
 
     return {
-      rows: sortRowsByDate(rows, dateBasis, sortDirection),
+      rows: sortRows(rows, dateBasis, sortBy, sortDirection === "desc" ? "desc" : "asc"),
       fetchedCount,
       expectedTotal,
       missingBasisDateCount
     };
   }
 
-  function buildOutput(mode, rows) {
+  function buildOutput(mode, rows, options = {}) {
+    const includeCustomer = options.includeCustomer !== false;
     const documentTitle = mode === "receipt" ? "Nyugtaszám" : "Számlaszám";
-    const header = ["Sorszám", documentTitle, "Vevő", "Keltezés dátuma", "Teljesítés ideje", "Fizetési határidő", "Nettó összeg", "ÁFA összege", "Bruttó összeg"];
-    return [header.join("\t"), ...rows.map((row, index) => [
-      index + 1, row.number, row.customer, row.issueDate, row.fulfillmentDate,
-      row.dueDate, row.net, row.vat, row.gross
-    ].join("\t"))].join("\n");
+    const header = includeCustomer
+      ? ["Sorszám", documentTitle, "Vevő", "Keltezés dátuma", "Teljesítés ideje", "Fizetési határidő", "Nettó összeg", "ÁFA összege", "Bruttó összeg"]
+      : ["Sorszám", documentTitle, "Keltezés dátuma", "Teljesítés ideje", "Fizetési határidő", "Nettó összeg", "ÁFA összege", "Bruttó összeg"];
+    return [header.join("\t"), ...rows.map((row, index) => (includeCustomer
+      ? [index + 1, row.number, row.customer, row.issueDate, row.fulfillmentDate, row.dueDate, row.net, row.vat, row.gross]
+      : [index + 1, row.number, row.issueDate, row.fulfillmentDate, row.dueDate, row.net, row.vat, row.gross]
+    ).join("\t"))].join("\n");
   }
 
   function copyText(text) {
@@ -716,18 +792,21 @@
     };
   }
 
-  function previewRowsHtml(rows) {
+  function previewRowsHtml(rows, includeCustomer = true) {
     const selected = rows.length > 10 ? [...rows.slice(0, 5), null, ...rows.slice(-5)] : rows;
+    const colCount = includeCustomer ? 9 : 8;
+    const amountStart = includeCustomer ? 5 : 4;
+    const amountEnd = includeCustomer ? 7 : 6;
     return selected.map(row => row === null
-      ? '<tr><td colspan="9" style="padding:7px;text-align:center;color:#6b7280">…</td></tr>'
-      : `<tr>${[
-        row.number, row.customer, plainDate(row.issueDate), plainDate(row.fulfillmentDate), plainDate(row.dueDate),
-        row.net, row.vat, row.gross, row.amountSource
-      ].map((value, index) => `<td style="padding:5px;border-bottom:1px solid #eee;${index >= 5 && index <= 7 ? "text-align:right" : ""}">${escapeHtml(value)}</td>`).join("")}</tr>`
+      ? `<tr><td colspan="${colCount}" style="padding:7px;text-align:center;color:#6b7280">…</td></tr>`
+      : `<tr>${(includeCustomer
+        ? [row.number, row.customer, plainDate(row.issueDate), plainDate(row.fulfillmentDate), plainDate(row.dueDate), row.net, row.vat, row.gross, row.amountSource]
+        : [row.number, plainDate(row.issueDate), plainDate(row.fulfillmentDate), plainDate(row.dueDate), row.net, row.vat, row.gross, row.amountSource]
+      ).map((value, index) => `<td style="padding:5px;border-bottom:1px solid #eee;${index >= amountStart && index <= amountEnd ? "text-align:right" : ""}">${escapeHtml(value)}</td>`).join("")}</tr>`
     ).join("");
   }
 
-  function showPreview(mode, result, range, filterLabel, fallbackVatRate, roundingMode, dateBasis, sortDirection) {
+  function showPreview(mode, result, range, filterLabel, fallbackVatRate, roundingMode, dateBasis, sortBy, sortDirection, includeCustomer) {
     return new Promise(resolve => {
       const analysis = analyzeRows(result.rows, result, range, dateBasis);
       const overlay = document.createElement("div");
@@ -736,12 +815,15 @@
       modal.style.cssText = "width:min(1250px,97vw);max-height:93vh;overflow:auto;padding:18px;border-radius:14px;background:#fff;color:#111827;box-shadow:0 16px 50px rgba(0,0,0,.35)";
       const issueHtml = analysis.issues.length ? `<ul>${analysis.issues.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>` : "Nem találtam kritikus hibát.";
       const warningHtml = analysis.warnings.length ? `<div style="padding:10px;margin:10px 0;background:#fffbeb;border:1px solid #fcd34d;border-radius:8px"><strong>Figyelmeztetések</strong><ul>${analysis.warnings.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul></div>` : "";
+      const tableHeaders = includeCustomer
+        ? ["Bizonylatszám", "Vevő", "Keltezés", "Teljesítés", "Határidő", "Nettó", "ÁFA", "Bruttó", "Forrás"]
+        : ["Bizonylatszám", "Keltezés", "Teljesítés", "Határidő", "Nettó", "ÁFA", "Bruttó", "Forrás"];
       modal.innerHTML = `
         <div style="display:flex;justify-content:space-between;gap:12px"><div><h2 style="margin:0 0 6px">Számlázz.hu export ellenőrzés</h2><strong style="color:${analysis.ok ? "#16a34a" : "#dc2626"}">${analysis.ok ? "✅ Rendben" : "⚠️ Ellenőrzést igényel"}</strong></div><button id="se-close">✕</button></div>
         <div style="padding:12px;margin:14px 0 10px;background:#dbeafe;border:2px solid #2563eb;border-radius:10px;color:#1e3a8a">
-          <small style="font-weight:700;text-transform:uppercase;letter-spacing:.04em">Szűrés és rendezés alapja</small><br>
-          <strong style="font-size:18px">${escapeHtml(dateBasisLabel(dateBasis))}</strong>
-          <span style="margin-left:8px">· ${escapeHtml(sortDirectionLabel(sortDirection))}</span>
+          <small style="font-weight:700;text-transform:uppercase;letter-spacing:.04em">Szűrés és rendezés</small><br>
+          <strong style="font-size:18px">Dátumalap: ${escapeHtml(dateBasisLabel(dateBasis))}</strong>
+          <span style="margin-left:8px">· Rendezés: <strong>${escapeHtml(sortByLabel(sortBy, dateBasis))}</strong> (${escapeHtml(sortDirectionLabel(sortDirection, sortBy))})</span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:9px;margin:14px 0">
           ${[
@@ -754,8 +836,8 @@
         </div>
         <div style="padding:10px;background:${analysis.ok ? "#ecfdf5" : "#fef2f2"};border:1px solid ${analysis.ok ? "#86efac" : "#fca5a5"};border-radius:8px">${issueHtml}</div>
         ${warningHtml}
-        <div style="padding:10px;margin:10px 0;background:#eff6ff;border:1px solid #93c5fd;border-radius:8px">Pótló ÁFA-kulcs: <strong>${fallbackVatRate === null ? "nincs" : `${fallbackVatRate}%`}</strong> · Kerekítés: <strong>${roundingMode === "integer" ? "egész összeg" : "2 tizedes"}</strong></div>
-        <div style="overflow:auto;border:1px solid #e5e7eb;border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:12px;white-space:nowrap"><thead><tr>${["Bizonylatszám", "Vevő", "Keltezés", "Teljesítés", "Határidő", "Nettó", "ÁFA", "Bruttó", "Forrás"].map(x => `<th style="padding:5px;text-align:left;border-bottom:1px solid #ddd">${x}</th>`).join("")}</tr></thead><tbody>${previewRowsHtml(result.rows)}</tbody></table></div>
+        <div style="padding:10px;margin:10px 0;background:#eff6ff;border:1px solid #93c5fd;border-radius:8px">Partner (vevő) neve oszlop: <strong>${includeCustomer ? "benne van" : "kihagyva"}</strong> · Pótló ÁFA-kulcs: <strong>${fallbackVatRate === null ? "nincs" : `${fallbackVatRate}%`}</strong> · Kerekítés: <strong>${roundingMode === "integer" ? "egész összeg" : "2 tizedes"}</strong></div>
+        <div style="overflow:auto;border:1px solid #e5e7eb;border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:12px;white-space:nowrap"><thead><tr>${tableHeaders.map(x => `<th style="padding:5px;text-align:left;border-bottom:1px solid #ddd">${x}</th>`).join("")}</tr></thead><tbody>${previewRowsHtml(result.rows, includeCustomer)}</tbody></table></div>
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px"><button id="se-cancel" style="padding:10px 14px">Mégse</button><button id="se-copy" style="padding:10px 14px;border:0;border-radius:8px;background:${analysis.ok ? "#16a34a" : "#f97316"};color:#fff;font-weight:700">${analysis.ok ? "Másolás Excelhez" : "Másolás így is"}</button></div>`;
       overlay.appendChild(modal);
       document.body.appendChild(overlay);
@@ -792,7 +874,7 @@
 
   function createPanel() {
     if (!document.body) return;
-    const scriptVersion = "3.2.3";
+    const scriptVersion = "3.3.0";
     const existingPanel = document.getElementById("szamlazz-export-panel");
     if (existingPanel?.dataset.exportVersion === scriptVersion) return;
     existingPanel?.remove();
@@ -802,16 +884,32 @@
     panel.style.cssText = "position:fixed;right:18px;bottom:88px;z-index:999999;width:min(350px,calc(100vw - 36px));max-height:calc(100vh - 104px);overflow-y:auto;padding:12px;box-sizing:border-box;border-radius:12px;background:#1f2937;color:#fff;box-shadow:0 8px 24px rgba(0,0,0,.25);font-family:Arial,sans-serif";
     const header = document.createElement("div");
     header.style.cssText = "display:flex;align-items:center;justify-content:space-between;margin-bottom:9px";
-    header.innerHTML = '<strong>Számlázz.hu export <small style="color:#93c5fd">v3.2.3</small></strong><button id="se-minimize" title="Panel összecsukása" style="border:0;border-radius:6px;padding:3px 8px;cursor:pointer">−</button>';
+    header.innerHTML = `<strong>Számlázz.hu export <small style="color:#93c5fd">v${scriptVersion}</small></strong><button id="se-minimize" title="Panel összecsukása" style="border:0;border-radius:6px;padding:3px 8px;cursor:pointer">−</button>`;
     const body = document.createElement("div");
 
     const modeSelect = createSelect([["Automatikus felismerés", "auto"], ["Nyugták", "receipt"], ["Kimenő számlák", "invoice"]]);
     const dateBasisHeading = document.createElement("div");
-    dateBasisHeading.textContent = "Másolás dátuma – szűrés és sorrend alapja";
+    dateBasisHeading.textContent = "Dátumszűrés és listázási sorrend";
     dateBasisHeading.style.cssText = "margin:4px 0 6px;color:#bfdbfe;font-size:13px;font-weight:700";
     const dateBasisSelect = createSelect([["Dátum alapja: Keltezés dátuma", "issue"], ["Dátum alapja: Teljesítés dátuma", "fulfillment"]]);
     const filterSelect = createSelect([["Összes tétel", "all"], ["Mai nap", "today"], ["Aktuális hét", "week"], ["Aktuális hónap", "month"], ["Aktuális év", "year"], ["Egyedi dátumtartomány", "custom"]]);
-    const sortSelect = createSelect([["Rendezés: Legújabb elöl", "desc"], ["Rendezés: Legrégebbi elöl", "asc"]]);
+    const sortBySelect = createSelect([
+      ["Rendezés alapja: Kiválasztott dátum", "date"],
+      ["Rendezés alapja: Bizonylatszám", "number"],
+      ["Rendezés alapja: Partner (vevő) neve", "customer"],
+      ["Rendezés alapja: Fizetési határidő", "dueDate"],
+      ["Rendezés alapja: Bruttó összeg", "gross"],
+      ["Rendezés alapja: Nettó összeg", "net"]
+    ]);
+    const sortSelect = createSelect([["Sorrend: Növekvő (legrégebbi elöl)", "asc"], ["Sorrend: Csökkenő (legújabb elöl)", "desc"]]);
+    const customerToggleLabel = document.createElement("label");
+    customerToggleLabel.style.cssText = "display:flex;align-items:center;gap:8px;margin-bottom:8px;padding:8px;border-radius:8px;background:#374151;font-size:12px;cursor:pointer;user-select:none";
+    const includeCustomerInput = document.createElement("input");
+    includeCustomerInput.type = "checkbox";
+    includeCustomerInput.style.cssText = "margin:0;width:15px;height:15px;cursor:pointer";
+    const customerToggleText = document.createElement("span");
+    customerToggleText.textContent = "Partner (vevő) nevének exportálása";
+    customerToggleLabel.append(includeCustomerInput, customerToggleText);
     const vatSelect = createSelect([["Hiányzó ÁFA pótlása: 27%", "27"], ["Hiányzó ÁFA pótlása: 18%", "18"], ["Hiányzó ÁFA pótlása: 5%", "5"], ["Hiányzó ÁFA pótlása: 0%", "0"], ["Egyedi ÁFA-kulcs", "custom"], ["Ne számolja ki", "none"]]);
     const roundingSelect = createSelect([["Számítás kerekítése: 2 tizedes", "decimal"], ["Számítás kerekítése: egész összeg", "integer"]]);
 
@@ -847,13 +945,20 @@
     status.textContent = "Készen áll.";
     status.style.cssText = "margin-top:8px;max-height:160px;overflow:auto;white-space:pre-wrap;font-size:12px;line-height:1.4";
 
-    const savedVat = localStorage.getItem(STORAGE.vatMode);
+    const savedVat = storageGet(STORAGE.vatMode);
     vatSelect.value = [...vatSelect.options].some(option => option.value === savedVat) ? savedVat : "27";
-    roundingSelect.value = localStorage.getItem(STORAGE.roundingMode) === "integer" ? "integer" : "decimal";
-    dateBasisSelect.value = localStorage.getItem(STORAGE.dateBasis) === "fulfillment" ? "fulfillment" : "issue";
-    sortSelect.value = localStorage.getItem(STORAGE.sortDirection) === "asc" ? "asc" : "desc";
-    customVatInput.value = localStorage.getItem(STORAGE.customVatRate) || "";
+    roundingSelect.value = storageGet(STORAGE.roundingMode) === "integer" ? "integer" : "decimal";
+    dateBasisSelect.value = storageGet(STORAGE.dateBasis) === "fulfillment" ? "fulfillment" : "issue";
+    const savedSortBy = storageGet(STORAGE.sortBy);
+    sortBySelect.value = [...sortBySelect.options].some(option => option.value === savedSortBy) ? savedSortBy : "date";
+    sortSelect.value = storageGet(STORAGE.sortDirection) === "desc" ? "desc" : "asc";
+    includeCustomerInput.checked = storageGet(STORAGE.includeCustomer) !== "0";
+    customVatInput.value = storageGet(STORAGE.customVatRate) || "";
 
+    function updateSortDirectionLabels() {
+      sortSelect.options[0].textContent = `Sorrend: ${sortDirectionLabel("asc", sortBySelect.value)}`;
+      sortSelect.options[1].textContent = `Sorrend: ${sortDirectionLabel("desc", sortBySelect.value)}`;
+    }
     function updateWarning() {
       customVatInput.style.display = vatSelect.value === "custom" ? "block" : "none";
       warning.textContent = vatSelect.value === "none"
@@ -886,14 +991,19 @@
     filterSelect.addEventListener("change", () => {
       dateBox.style.display = filterSelect.value === "custom" ? "flex" : "none";
     });
-    dateBasisSelect.addEventListener("change", () => localStorage.setItem(STORAGE.dateBasis, dateBasisSelect.value));
-    sortSelect.addEventListener("change", () => localStorage.setItem(STORAGE.sortDirection, sortSelect.value));
+    dateBasisSelect.addEventListener("change", () => storageSet(STORAGE.dateBasis, dateBasisSelect.value));
+    sortBySelect.addEventListener("change", () => {
+      storageSet(STORAGE.sortBy, sortBySelect.value);
+      updateSortDirectionLabels();
+    });
+    sortSelect.addEventListener("change", () => storageSet(STORAGE.sortDirection, sortSelect.value));
+    includeCustomerInput.addEventListener("change", () => storageSet(STORAGE.includeCustomer, includeCustomerInput.checked ? "1" : "0"));
     vatSelect.addEventListener("change", () => {
-      localStorage.setItem(STORAGE.vatMode, vatSelect.value);
+      storageSet(STORAGE.vatMode, vatSelect.value);
       updateWarning();
     });
-    customVatInput.addEventListener("change", () => localStorage.setItem(STORAGE.customVatRate, customVatInput.value));
-    roundingSelect.addEventListener("change", () => localStorage.setItem(STORAGE.roundingMode, roundingSelect.value));
+    customVatInput.addEventListener("change", () => storageSet(STORAGE.customVatRate, customVatInput.value));
+    roundingSelect.addEventListener("change", () => storageSet(STORAGE.roundingMode, roundingSelect.value));
     stopButton.addEventListener("click", () => activeController?.abort());
 
     actionButton.addEventListener("click", async () => {
@@ -907,17 +1017,19 @@
         const fallbackVatRate = selectedVatRate();
         const roundingMode = roundingSelect.value === "integer" ? "integer" : "decimal";
         const dateBasis = dateBasisSelect.value === "fulfillment" ? "fulfillment" : "issue";
-        const sortDirection = sortSelect.value === "asc" ? "asc" : "desc";
+        const sortBy = sortBySelect.value || "date";
+        const sortDirection = sortSelect.value === "desc" ? "desc" : "asc";
+        const includeCustomer = includeCustomerInput.checked;
         activeController = new AbortController();
-        const result = await exportMode(mode, range, fallbackVatRate, roundingMode, dateBasis, sortDirection, log, activeController.signal);
+        const result = await exportMode(mode, range, fallbackVatRate, roundingMode, dateBasis, sortDirection, log, activeController.signal, sortBy);
         if (!result.rows.length) throw new Error("A kiválasztott szűrésre nincs exportálható tétel.");
         const filterLabel = filterSelect.options[filterSelect.selectedIndex]?.textContent || "Ismeretlen szűrés";
-        const confirmed = await showPreview(mode, result, range, filterLabel, fallbackVatRate, roundingMode, dateBasis, sortDirection);
+        const confirmed = await showPreview(mode, result, range, filterLabel, fallbackVatRate, roundingMode, dateBasis, sortBy, sortDirection, includeCustomer);
         if (!confirmed) {
           log(`Másolás megszakítva.\nLekért tételek: ${result.fetchedCount}\nExportált sorok: ${result.rows.length}`);
           return;
         }
-        const output = buildOutput(mode, result.rows);
+        const output = buildOutput(mode, result.rows, { includeCustomer });
         if (!copyText(output)) {
           console.log(output);
           throw new Error("Nem sikerült a vágólapra másolni; az adatok a Console-ban láthatók.");
@@ -937,23 +1049,24 @@
       }
     });
 
-    body.append(modeSelect, dateBasisHeading, dateBasisSelect, filterSelect, dateBox, sortSelect, vatSelect, customVatInput, roundingSelect, warning, sessionStatus, actionButton, stopButton, status);
+    body.append(modeSelect, dateBasisHeading, dateBasisSelect, filterSelect, dateBox, sortBySelect, sortSelect, customerToggleLabel, vatSelect, customVatInput, roundingSelect, warning, sessionStatus, actionButton, stopButton, status);
     panel.append(header, body);
     document.body.appendChild(panel);
 
     const minimize = header.querySelector("#se-minimize");
-    const startMinimized = localStorage.getItem(STORAGE.minimized) === "1";
+    const startMinimized = storageGet(STORAGE.minimized) === "1";
     function setMinimized(value) {
       body.style.display = value ? "none" : "block";
       minimize.textContent = value ? "+" : "−";
       minimize.title = value ? "Panel kinyitása" : "Panel összecsukása";
-      localStorage.setItem(STORAGE.minimized, value ? "1" : "0");
+      storageSet(STORAGE.minimized, value ? "1" : "0");
     }
     minimize.addEventListener("click", () => setMinimized(body.style.display !== "none"));
     window.addEventListener("szamlazz-export-session-updated", updateSessionStatus);
     const panelVersionKey = "szamlazz_export_panel_version";
-    setMinimized(localStorage.getItem(panelVersionKey) === scriptVersion && startMinimized);
-    localStorage.setItem(panelVersionKey, scriptVersion);
+    setMinimized(storageGet(panelVersionKey) === scriptVersion && startMinimized);
+    storageSet(panelVersionKey, scriptVersion);
+    updateSortDirectionLabels();
     updateWarning();
     updateSessionStatus();
   }

@@ -50,7 +50,7 @@ function setup(respond = () => response(200), initialStorage = {}) {
   });
   assert.ok(source.includes('  waitForBody();'));
   vm.runInContext(source.replace('  waitForBody();',
-    '  globalThis.testApi = { postJson, normalizeHeaders, exportMode, rememberSessionHeaders, session: () => sessionHeaders };'), context);
+    '  globalThis.testApi = { postJson, normalizeHeaders, exportMode, rememberSessionHeaders, sortRows, makeRow, buildOutput, previewRowsHtml, resolveAmounts, session: () => sessionHeaders };'), context);
   const seed = (company = 'company-old', token = 'token-old') => {
     context.testApi.rememberSessionHeaders(session(company, token), URL);
     events.length = 0;
@@ -376,4 +376,84 @@ test('valid JSON without a list is an error rather than an empty export', async 
   const env = setup(() => response(200, '{"loginRequired":true}'));
   await assert.rejects(env.exportMode('invoice', {}, null, 'integer', 'issue', 'desc',
     () => {}, new AbortController().signal), /nem tartalmaz számla- vagy nyugtalistát/);
+});
+
+test('exportMode defaults to ascending date order and supports sortBy preferences', async () => {
+  const items = [
+    { szfej: { szlasz: 'INV-10', keltDat: '2026-03-15', fizHat: '2026-03-30', netOssz: 200, afaOssz: 54, brOssz: 254 }, partner: { nev: 'Zoltán Kft.' } },
+    { szfej: { szlasz: 'INV-2', keltDat: '2026-01-10', fizHat: '2026-04-01', netOssz: 500, afaOssz: 135, brOssz: 635 }, partner: { nev: 'Ábel Bt.' } },
+    { szfej: { szlasz: 'INV-3', keltDat: '2026-02-20', fizHat: '2026-02-28', netOssz: 100, afaOssz: 27, brOssz: 127 }, partner: { nev: '' } }
+  ];
+  const makeEnv = () => setup(() => response(200, JSON.stringify({ items, hasNextPage: false, totalSize: 3 })));
+
+  const numbers = result => Array.from(result.rows, r => r.number);
+
+  const defaultAsc = await makeEnv().exportMode('invoice', {}, null, 'integer', 'issue', undefined, () => {}, new AbortController().signal);
+  assert.deepEqual(numbers(defaultAsc), ['INV-2', 'INV-3', 'INV-10']);
+
+  const descDate = await makeEnv().exportMode('invoice', {}, null, 'integer', 'issue', 'desc', () => {}, new AbortController().signal, 'date');
+  assert.deepEqual(numbers(descDate), ['INV-10', 'INV-3', 'INV-2']);
+
+  const byNumber = await makeEnv().exportMode('invoice', {}, null, 'integer', 'issue', 'asc', () => {}, new AbortController().signal, 'number');
+  assert.deepEqual(numbers(byNumber), ['INV-2', 'INV-3', 'INV-10']);
+
+  const byCustomer = await makeEnv().exportMode('invoice', {}, null, 'integer', 'issue', 'asc', () => {}, new AbortController().signal, 'customer');
+  assert.deepEqual(numbers(byCustomer), ['INV-2', 'INV-10', 'INV-3']);
+
+  const byGrossDesc = await makeEnv().exportMode('invoice', {}, null, 'integer', 'issue', 'desc', () => {}, new AbortController().signal, 'gross');
+  assert.deepEqual(numbers(byGrossDesc), ['INV-2', 'INV-10', 'INV-3']);
+
+  const byDueAsc = await makeEnv().exportMode('invoice', {}, null, 'integer', 'issue', 'asc', () => {}, new AbortController().signal, 'dueDate');
+  assert.deepEqual(numbers(byDueAsc), ['INV-3', 'INV-10', 'INV-2']);
+});
+
+test('partner name extraction unwraps objects, skips blank strings, and works for receipts', () => {
+  const env = setup();
+  const fromObject = env.makeRow('invoice', {
+    szfej: { szlasz: 'INV-1', vevo: { nev: 'Objektum Kft.' }, keltDat: '2026-01-01' }
+  }, null, 'decimal');
+  assert.equal(fromObject.customer, 'Objektum Kft.');
+
+  const fromFallback = env.makeRow('invoice', {
+    szfej: { szlasz: 'INV-2', vevoNev: '   ', keltDat: '2026-01-02' },
+    partner: { nev: 'Partner Bt.' }
+  }, null, 'decimal');
+  assert.equal(fromFallback.customer, 'Partner Bt.');
+
+  const receiptPartner = env.makeRow('receipt', {
+    nyfej: { nyugtaszam: 'NY-1', keltDat: '2026-01-03' },
+    partner: { teljesNev: 'Nyugta Vevő' }
+  }, null, 'decimal');
+  assert.equal(receiptPartner.customer, 'Nyugta Vevő');
+});
+
+test('buildOutput and previewRowsHtml support toggling partner name column', () => {
+  const env = setup();
+  const row = env.makeRow('invoice', {
+    szfej: { szlasz: 'INV-1', vevoNev: 'Teszt Kft.', keltDat: '2026-01-01', netOssz: 100, afaOssz: 27, brOssz: 127 }
+  }, null, 'decimal');
+
+  const withPartner = env.buildOutput('invoice', [row], { includeCustomer: true }).split('\n');
+  assert.equal(withPartner[0].split('\t').length, 9);
+  assert.equal(withPartner[0].split('\t')[2], 'Vevő');
+  assert.equal(withPartner[1].split('\t')[2], 'Teszt Kft.');
+
+  const withoutPartner = env.buildOutput('invoice', [row], { includeCustomer: false }).split('\n');
+  assert.equal(withoutPartner[0].split('\t').length, 8);
+  assert.equal(withoutPartner[0].includes('Vevő'), false);
+  assert.equal(withoutPartner[1].includes('Teszt Kft.'), false);
+
+  const manyRows = Array.from({ length: 12 }, () => row);
+  assert.match(env.previewRowsHtml(manyRows, true), /colspan="9"/);
+  assert.match(env.previewRowsHtml(manyRows, false), /colspan="8"/);
+  assert.equal(env.previewRowsHtml([row], false).includes('Teszt Kft.'), false);
+});
+
+test('resolveAmounts labels gross-only fallback VAT calculation accurately', () => {
+  const env = setup();
+  const result = env.resolveAmounts('', '', 1270, 27, 'integer');
+  assert.equal(result.net, 1000);
+  assert.equal(result.vat, 270);
+  assert.equal(result.gross, 1270);
+  assert.equal(result.source, '27% alapján számítva');
 });
