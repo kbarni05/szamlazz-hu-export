@@ -420,6 +420,17 @@ test('partner name extraction unwraps objects, skips blank strings, and works fo
   }, null, 'decimal');
   assert.equal(fromFallback.customer, 'Partner Bt.');
 
+  const fromAbbreviated = env.makeRow('invoice', {
+    szfej: { szlasz: 'INV-3', vnev: 'Rövidített Kft.', keltDat: '2026-01-03', szallito: { nev: 'Saját Cég Kft.' } }
+  }, null, 'decimal');
+  assert.equal(fromAbbreviated.customer, 'Rövidített Kft.');
+
+  const fromSplitName = env.makeRow('invoice', {
+    szfej: { szlasz: 'INV-4', keltDat: '2026-01-04', szallito: { nev: 'Saját Cég Kft.' } },
+    partner: { vezeteknev: 'Kovács', keresztnev: 'János' }
+  }, null, 'decimal');
+  assert.equal(fromSplitName.customer, 'Kovács János');
+
   const receiptPartner = env.makeRow('receipt', {
     nyfej: { nyugtaszam: 'NY-1', keltDat: '2026-01-03' },
     partner: { teljesNev: 'Nyugta Vevő' }

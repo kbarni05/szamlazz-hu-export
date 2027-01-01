@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Számlázz.hu teljes export szűrővel és ÁFA-számítással
 // @namespace    https://github.com/kbarni05/szamlazz-hu-export
-// @version      3.3.0
+// @version      3.3.1
 // @description  Kimenő számlák és nyugták ellenőrzött, Excelbe másolható exportja választható dátumalappal, rendezési preferenciával, opcionális partnernévvel és ÁFA-számítással
 // @author       kbarni05
 // @homepageURL  https://github.com/kbarni05/szamlazz-hu-export
@@ -203,6 +203,8 @@
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#039;");
 
+  const EXCLUDED_CUSTOMER_BRANCHES = /^(?:szallito|elado|kiallito|seller|issuer|sajat|usr|user|creator|modifier)/i;
+
   function unwrapText(value) {
     if (!hasValue(value)) return "";
     if (typeof value !== "object") {
@@ -210,13 +212,48 @@
       return text ? value : "";
     }
     for (const key of [
-      "nev", "name", "teljesNev", "fullName", "displayName",
-      "partnerNev", "vevoNev", "cegnev", "companyName"
+      "nev", "name", "teljesNev", "fullName", "displayName", "megnevezes",
+      "rovidNev", "partnerNev", "vevoNev", "vNev", "pNev", "cegnev", "companyName"
     ]) {
       const nested = value[key];
       if (hasValue(nested) && typeof nested !== "object" && String(nested).trim()) return nested;
     }
+    const last = value.vezeteknev ?? value.vezetekNev ?? value.lastName;
+    const first = value.keresztnev ?? value.keresztNev ?? value.firstName;
+    if (hasValue(last) && hasValue(first) && typeof last !== "object" && typeof first !== "object") {
+      const combined = `${String(last).trim()} ${String(first).trim()}`.trim();
+      if (combined) return combined;
+    }
     return "";
+  }
+
+  function findTextByKeys(root, candidateKeys, options = {}) {
+    if (!root || typeof root !== "object") return "";
+    const wanted = new Set(candidateKeys.map(normalizeFieldName));
+    const skipBranches = options.skipBranches || null;
+    const visited = new Set();
+
+    function walk(value) {
+      if (!value || typeof value !== "object" || visited.has(value)) return "";
+      visited.add(value);
+
+      for (const [key, child] of Object.entries(value)) {
+        if (skipBranches && skipBranches.test(key)) continue;
+        if (wanted.has(normalizeFieldName(key))) {
+          const text = unwrapText(child);
+          if (text !== "") return text;
+        }
+      }
+
+      for (const [key, child] of Object.entries(value)) {
+        if (skipBranches && skipBranches.test(key)) continue;
+        const result = walk(child);
+        if (result !== "") return result;
+      }
+      return "";
+    }
+
+    return walk(root);
   }
 
   function firstExisting(object, keys) {
@@ -541,10 +578,40 @@
       || deepFindValue(item, [/^szlasz$/, /^szamlaszam$/, /^bizonylatszam$/]);
   }
 
+  const CUSTOMER_KEYS = [
+    "vevoNev", "vNev", "vevo", "vevoCegnev", "vCegnev", "vevoTeljesNev",
+    "partnerNev", "pNev", "partnerCegnev", "partnerName", "partnerMegnevezes",
+    "cegnev", "ugyfelNev", "vasarloNev", "megrendeloNev",
+    "customerName", "buyerName", "clientName", "companyName", "recipientName",
+    "vevoNev1", "partnerNev1"
+  ];
+  const PARTNER_OBJECT_KEYS = [
+    ...CUSTOMER_KEYS,
+    "nev", "name", "teljesNev", "fullName", "displayName", "megnevezes", "rovidNev", "title", "label"
+  ];
+
+  function extractCustomerName(head, item) {
+    const fromHead = findTextByKeys(head, CUSTOMER_KEYS, { skipBranches: EXCLUDED_CUSTOMER_BRANCHES });
+    if (fromHead !== "") return fromHead;
+
+    const partnerCandidates = [
+      head?.partner, head?.vevo, head?.buyer, head?.customer,
+      item?.partner, item?.vevo, item?.buyer, item?.customer, item?.payeeCase?.partner
+    ];
+    for (const candidate of partnerCandidates) {
+      const direct = unwrapText(candidate);
+      if (direct !== "") return direct;
+      const nested = findTextByKeys(candidate, PARTNER_OBJECT_KEYS, { skipBranches: EXCLUDED_CUSTOMER_BRANCHES });
+      if (nested !== "") return nested;
+    }
+
+    return firstExisting(head, ["nev", "megnevezes", "name"])
+      || findTextByKeys(item, CUSTOMER_KEYS, { skipBranches: EXCLUDED_CUSTOMER_BRANCHES })
+      || deepFindValue(item, [/^vnev$/, /^pnev$/, /vevo.*nev/, /partner.*nev/, /customer.*name/, /buyer.*name/, /^cegnev$/]);
+  }
+
   function invoiceCustomer(szfej, item) {
-    return firstExisting(szfej, ["vevoNev", "vevonev", "vevo", "partnerNev", "partnernev", "cegnev", "nev"])
-      || firstExisting(item?.partner, ["nev", "name", "teljesNev", "fullName", "displayName", "partnerNev", "vevoNev", "cegnev", "companyName"])
-      || deepFindValue(item, [/^vevonev$/, /^partnernev$/, /customername/, /buyername/, /^cegnev$/]);
+    return extractCustomerName(szfej, item);
   }
 
   const invoiceIssueDate = (szfej, item) => firstExisting(szfej, ["keltDat", "keltDatum", "keltezes", "issueDate"])
@@ -577,9 +644,7 @@
       || deepFindValue(item, [/^nyugtaszam$/, /^bizonylatszam$/]);
   }
 
-  const receiptCustomer = (nyfej, item) => firstExisting(nyfej, ["vevoNev", "vevonev", "vevo", "partnerNev", "partnernev", "cegnev", "nev"])
-    || firstExisting(item?.partner, ["nev", "name", "teljesNev", "fullName", "displayName", "partnerNev", "vevoNev", "cegnev", "companyName"])
-    || deepFindValue(item, [/^vevonev$/, /^partnernev$/, /customername/, /buyername/, /^cegnev$/]);
+  const receiptCustomer = (nyfej, item) => extractCustomerName(nyfej, item);
   const receiptIssueDate = (nyfej, item) => firstExisting(nyfej, ["keltDat", "keltDatum", "keltezes", "issueDate"])
     || deepFindValue(item, [/^keltdat$/, /keltdatum/, /issuedate/]);
   const receiptFulfillmentDate = nyfej => firstExisting(nyfej, ["teljDat", "teljDatum", "teljesitesDat", "teljesitesDatum"]);
@@ -657,6 +722,7 @@
     let fetchedCount = 0;
     let expectedTotal = null;
     let missingBasisDateCount = 0;
+    let firstItemKeys = null;
 
     for (let page = 0; page < CONFIG.maxPages; page++) {
       if (signal.aborted) throw new DOMException("Megszakítva", "AbortError");
@@ -683,6 +749,14 @@
       fetchedCount += items.length;
 
       for (const item of items) {
+        if (!firstItemKeys) {
+          const headObj = isInvoice ? item.szfej : item.nyfej;
+          firstItemKeys = {
+            item: Object.keys(item || {}),
+            head: Object.keys(headObj || {}),
+            partner: item?.partner && typeof item.partner === "object" ? Object.keys(item.partner) : []
+          };
+        }
         const row = makeRow(mode, item, fallbackVatRate, roundingMode);
         const basisDate = rowBasisDate(row, dateBasis);
         if (!validPlainDate(basisDate)) missingBasisDateCount++;
@@ -694,8 +768,13 @@
       await sleep(100);
     }
 
+    const sortedRows = sortRows(rows, dateBasis, sortBy, sortDirection === "desc" ? "desc" : "asc");
+    if (sortedRows.length && sortedRows.every(row => !row.customer) && firstItemKeys) {
+      console.info("[Számlázz export] A vevő neve nem volt kiolvasható. Elérhető API kulcsok:", firstItemKeys);
+    }
+
     return {
-      rows: sortRows(rows, dateBasis, sortBy, sortDirection === "desc" ? "desc" : "asc"),
+      rows: sortedRows,
       fetchedCount,
       expectedTotal,
       missingBasisDateCount
@@ -874,7 +953,7 @@
 
   function createPanel() {
     if (!document.body) return;
-    const scriptVersion = "3.3.0";
+    const scriptVersion = "3.3.1";
     const existingPanel = document.getElementById("szamlazz-export-panel");
     if (existingPanel?.dataset.exportVersion === scriptVersion) return;
     existingPanel?.remove();
@@ -914,13 +993,18 @@
     const roundingSelect = createSelect([["Számítás kerekítése: 2 tizedes", "decimal"], ["Számítás kerekítése: egész összeg", "integer"]]);
 
     const dateBox = document.createElement("div");
-    dateBox.style.cssText = "display:none;gap:6px;margin-bottom:8px";
+    dateBox.style.cssText = "display:flex;gap:6px;margin-bottom:8px";
     const fromInput = document.createElement("input");
     const toInput = document.createElement("input");
-    for (const input of [fromInput, toInput]) {
+    for (const [labelText, input] of [["Ettől", fromInput], ["Eddig", toInput]]) {
+      const wrap = document.createElement("label");
+      wrap.style.cssText = "display:flex;flex-direction:column;gap:3px;width:50%;font-size:11px;color:#d1d5db";
+      const caption = document.createElement("span");
+      caption.textContent = labelText;
       input.type = "date";
-      input.style.cssText = "width:50%;padding:8px;border:0;border-radius:8px;box-sizing:border-box";
-      dateBox.appendChild(input);
+      input.style.cssText = "width:100%;padding:7px 6px;border:0;border-radius:8px;background:#fff;color:#111827;color-scheme:light;box-sizing:border-box;font-size:12px;cursor:pointer";
+      wrap.append(caption, input);
+      dateBox.appendChild(wrap);
     }
 
     const customVatInput = document.createElement("input");
@@ -988,9 +1072,19 @@
       stopButton.style.display = busy ? "block" : "none";
     }
 
-    filterSelect.addEventListener("change", () => {
-      dateBox.style.display = filterSelect.value === "custom" ? "flex" : "none";
-    });
+    function syncDateInputsFromFilter() {
+      if (filterSelect.value === "custom") return;
+      const range = filterRange(filterSelect.value, "", "");
+      fromInput.value = range.from;
+      toInput.value = range.to;
+    }
+
+    filterSelect.addEventListener("change", syncDateInputsFromFilter);
+    for (const input of [fromInput, toInput]) {
+      input.addEventListener("change", () => {
+        if (fromInput.value || toInput.value) filterSelect.value = "custom";
+      });
+    }
     dateBasisSelect.addEventListener("change", () => storageSet(STORAGE.dateBasis, dateBasisSelect.value));
     sortBySelect.addEventListener("change", () => {
       storageSet(STORAGE.sortBy, sortBySelect.value);

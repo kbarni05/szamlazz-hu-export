@@ -24,6 +24,11 @@ A repó nem tartalmaz tokent, cookie-t, jelszót vagy más bejelentkezési adato
 
 A Tampermonkey és a ScriptCat az userscript fejlécében megadott `@updateURL` és `@downloadURL` alapján tudja ellenőrizni az új verziókat. ScriptCatban a script Settings fülén a Check Update kapcsolót is engedélyezni kell. Minden kiadott javítás verziószám-emeléssel a `main` ágra kerül.
 
+## Változások a 3.3.1 verzióban
+
+- Bővített, kis-/nagybetű- és ékezetfüggetlen vevő-/partnernév-felismerés (pl. `vnev`, `pnev`, `cegNev`, `megnevezes`, beágyazott partner/vevő objektumok, vezetéknév + keresztnév), kizárva a szállító/kiállító mezőket.
+- Az `Ettől` – `Eddig` naptáras dátumválasztó mezők folyamatosan láthatók, világos háttérrel és látható naptár ikonnal; dátum kiválasztásakor automatikusan egyedi tartományra váltanak.
+
 ## Változások a 3.3.0 verzióban
 
 - Alapértelmezett növekvő dátumsorrend (legrégebbi elöl) a csökkenő helyett.
